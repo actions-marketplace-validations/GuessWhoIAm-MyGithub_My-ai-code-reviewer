@@ -29,7 +29,7 @@ export class OpenAIProvider implements AIProvider {
           : {}),
         messages: [
           {
-            role: "system",
+            role: "user",
             content: prompt,
           },
         ],
