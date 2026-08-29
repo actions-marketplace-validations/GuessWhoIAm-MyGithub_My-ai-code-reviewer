@@ -1,6 +1,476 @@
 require('./sourcemap-register.js');/******/ (() => { // webpackBootstrap
 /******/ 	var __webpack_modules__ = ({
 
+/***/ 4029:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.summarizeChangedFiles = exports.selectCallerCandidates = exports.buildReviewGroups = exports.formatFileDiff = exports.getNewFileLineNumber = exports.correctRelatedPaths = exports.referencesAnySymbol = exports.extractDeclaredSymbols = exports.resolveImportSpecifier = exports.extractImportSpecifiers = exports.languageOf = exports.estimateTokens = exports.MAX_REFERENCES_PER_BATCH = exports.MAX_REFERENCE_CANDIDATES = void 0;
+// Pure cross-file analysis helpers: import heuristics, diff rendering, and
+// review-batch grouping. No IO here so everything is directly testable.
+// Repo files scanned for reverse references (callers) per batch
+exports.MAX_REFERENCE_CANDIDATES = 30;
+// Unchanged related files actually included per batch
+exports.MAX_REFERENCES_PER_BATCH = 6;
+// Rough heuristic for code/diff content: ~4 characters per token
+function estimateTokens(text) {
+    return Math.ceil(text.length / 4);
+}
+exports.estimateTokens = estimateTokens;
+// --- Import extraction -------------------------------------------------------
+const JS_IMPORT_RES = [
+    /import\s[^;'"()]*?from\s*['"]([^'"]+)['"]/g,
+    /export\s[^;'"()]*?from\s*['"]([^'"]+)['"]/g,
+    /require\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /import\(\s*['"]([^'"]+)['"]\s*\)/g,
+];
+const PY_IMPORT_RES = [
+    /^\s*from\s+([.\w]+)\s+import\s+/gm,
+    /^\s*import\s+([.\w]+)/gm,
+];
+const JVM_IMPORT_RES = [/^\s*import\s+(?:static\s+)?([\w.]+)\s*;/gm];
+const SWIFT_IMPORT_RES = [/(?:@testable\s+)?import\s+([A-Za-z_][A-Za-z0-9_]*)/g];
+// C/C++ quoted includes only: angle brackets are system/SDK headers
+const C_INCLUDE_RES = [/#\s*include\s*"([^"]+)"/g];
+// Swift links files by symbol references, not file imports; type names
+// declared on changed lines identify what nearby files may be using
+const SWIFT_DECLARATION_RES = /\b(?:struct|class|enum|protocol|actor|extension|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+function languageOf(path) {
+    const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+    if (["ts", "tsx", "js", "jsx", "mjs", "cjs", "vue", "svelte"].includes(ext))
+        return "js";
+    if (ext === "py")
+        return "python";
+    if (ext === "go")
+        return "go";
+    if (["java", "kt", "kts"].includes(ext))
+        return "jvm";
+    if (ext === "swift")
+        return "swift";
+    if (["c", "h", "cpp", "hpp", "cc", "cxx"].includes(ext))
+        return "c";
+    return "unknown";
+}
+exports.languageOf = languageOf;
+function extractImportSpecifiers(filePath, content) {
+    const lang = languageOf(filePath);
+    const specs = [];
+    const collect = (re) => {
+        for (const m of content.matchAll(re))
+            if (m[1])
+                specs.push(m[1]);
+    };
+    if (lang === "js") {
+        JS_IMPORT_RES.forEach(collect);
+    }
+    else if (lang === "python") {
+        PY_IMPORT_RES.forEach(collect);
+    }
+    else if (lang === "go") {
+        // Only strings inside import blocks count, so arbitrary string literals
+        // are not mistaken for imports
+        for (const block of content.matchAll(/import\s*\(([\s\S]*?)\)/g)) {
+            for (const q of block[1].matchAll(/"([^"]+)"/g))
+                specs.push(q[1]);
+        }
+        collect(/(?:^|\n)import\s+"([^"]+)"/g);
+    }
+    else if (lang === "jvm") {
+        JVM_IMPORT_RES.forEach(collect);
+    }
+    else if (lang === "swift") {
+        SWIFT_IMPORT_RES.forEach(collect);
+    }
+    else if (lang === "c") {
+        C_INCLUDE_RES.forEach(collect);
+    }
+    return [...new Set(specs)];
+}
+exports.extractImportSpecifiers = extractImportSpecifiers;
+function normalizeRepoPath(p) {
+    const out = [];
+    for (const part of p.split("/")) {
+        if (part === "" || part === ".")
+            continue;
+        if (part === "..")
+            out.pop();
+        else
+            out.push(part);
+    }
+    return out.join("/");
+}
+// Resolve an import specifier against a set of known repo paths. Returns the
+// matched path, or null for bare package imports (node_modules, stdlib, ...).
+function resolveImportSpecifier(fromPath, spec, candidatePaths) {
+    const lang = languageOf(fromPath);
+    if (lang === "go" || lang === "jvm") {
+        // Module-path style imports matched by path suffix, each with its own
+        // direction: Go module paths ("github.com/org/repo/pkg") contain the
+        // repo-relative package dir; JVM class imports ("a.b.C") match the file
+        // path; JVM wildcard imports ("a.b.*") name a package that the
+        // candidate's directory must end with.
+        const wildcard = /\.\*$/.test(spec);
+        const dotted = spec.replace(/\.\*$/, "").replace(/\./g, "/");
+        const dirOf = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+        for (const p of candidatePaths) {
+            if (lang === "go") {
+                const dir = dirOf(p);
+                if (dir && (dotted === dir || dotted.endsWith("/" + dir)))
+                    return p;
+            }
+            else if (wildcard) {
+                const dir = dirOf(p);
+                if (dir && (dir === dotted || dir.endsWith("/" + dotted)))
+                    return p;
+            }
+            else {
+                const noExt = p.replace(/\.[^.]+$/, "");
+                if (noExt === dotted || noExt.endsWith("/" + dotted))
+                    return p;
+            }
+        }
+        return null;
+    }
+    if (lang === "python" && spec.startsWith(".")) {
+        // Python relative import: the first dot means the containing package,
+        // each additional dot goes up one level ("..sib.mod" → ../sib/mod.py)
+        const dots = spec.match(/^[.]*/)[0].length;
+        const rest = spec.slice(dots).replace(/\./g, "/");
+        let base = fromPath.includes("/")
+            ? fromPath.slice(0, fromPath.lastIndexOf("/"))
+            : "";
+        for (let u = 1; u < dots; u++) {
+            base = base.includes("/") ? base.slice(0, base.lastIndexOf("/")) : "";
+        }
+        const joined = normalizeRepoPath(base + "/" + rest);
+        for (const tail of ["", ".py", "/__init__.py"]) {
+            if (candidatePaths.has(joined + tail))
+                return joined + tail;
+        }
+        return null;
+    }
+    if (lang === "c") {
+        // Quoted includes resolve against the includer's directory and the repo
+        // root; fall back to a path-suffix match (components expose their own
+        // include dirs, so "driver/gpio.h" may live anywhere in the tree)
+        const bases = [
+            fromPath.includes("/")
+                ? fromPath.slice(0, fromPath.lastIndexOf("/")) + "/"
+                : "",
+            "",
+        ];
+        for (const base of bases) {
+            const p = normalizeRepoPath(base + spec);
+            if (candidatePaths.has(p))
+                return p;
+        }
+        for (const p of candidatePaths) {
+            if (p === spec || p.endsWith("/" + spec))
+                return p;
+        }
+        return null;
+    }
+    if (lang === "swift") {
+        // Only local SPM modules resolve to repo paths: "import MyKit" links to
+        // the target's sources directory; system frameworks (SwiftUI, ...) never
+        // match repo files
+        for (const p of candidatePaths) {
+            const target = p.match(/(?:^|\/)Sources\/([^/]+)\//);
+            if (target && target[1] === spec)
+                return p;
+        }
+        return null;
+    }
+    if (spec.startsWith(".")) {
+        // Relative specifier (JS/TS)
+        const base = fromPath.includes("/")
+            ? fromPath.slice(0, fromPath.lastIndexOf("/"))
+            : "";
+        const joined = normalizeRepoPath(`${base}/${spec}`);
+        for (const tail of [
+            "",
+            ".ts",
+            ".tsx",
+            ".js",
+            ".jsx",
+            ".mjs",
+            ".cjs",
+            ".py",
+            "/index.ts",
+            "/index.tsx",
+            "/index.js",
+            "/index.jsx",
+            "/__init__.py",
+        ]) {
+            if (candidatePaths.has(joined + tail))
+                return joined + tail;
+        }
+        return null;
+    }
+    if (lang === "python") {
+        // Absolute module path: resolve against the repo root and the importer's
+        // own directory (implicit namespace packages)
+        const mod = spec.replace(/\./g, "/");
+        const bases = [
+            "",
+            fromPath.includes("/")
+                ? fromPath.slice(0, fromPath.lastIndexOf("/")) + "/"
+                : "",
+        ];
+        for (const base of bases) {
+            for (const tail of [".py", "/__init__.py"]) {
+                const p = normalizeRepoPath(base + mod + tail);
+                if (candidatePaths.has(p))
+                    return p;
+            }
+        }
+    }
+    return null;
+}
+exports.resolveImportSpecifier = resolveImportSpecifier;
+// --- Symbol-reference linkage (Swift and other module-scoped languages) ----
+// Swift files in the same module reference each other by type name with no
+// import statement, so declared type names on changed lines are the linkage
+// signal for finding unchanged callers.
+function extractDeclaredSymbols(text) {
+    const names = new Set();
+    for (const m of text.matchAll(SWIFT_DECLARATION_RES)) {
+        const name = m[1];
+        // Uppercase-initial names of decent length: types are the cross-file
+        // contract in Swift; lowercase members (body, name, ...) are ubiquitous
+        if (/^[A-Z]/.test(name) && name.length >= 4)
+            names.add(name);
+    }
+    return [...names].slice(0, 80);
+}
+exports.extractDeclaredSymbols = extractDeclaredSymbols;
+function referencesAnySymbol(content, symbols) {
+    if (symbols.length === 0)
+        return false;
+    return new RegExp(`\\b(?:${symbols.join("|")})\\b`).test(content);
+}
+exports.referencesAnySymbol = referencesAnySymbol;
+// Correct model-claimed "related file" paths against the paths the model
+// actually saw (batch files, PR changed files, reference files): exact match
+// first, then path-suffix, then basename with the closest directory. Claims
+// that match nothing the model could have seen are dropped — the anchor file
+// is validated separately and relatedFiles is informational.
+function correctRelatedPaths(claimed, knownPaths) {
+    const known = new Set(knownPaths);
+    const corrected = [];
+    for (const raw of claimed) {
+        const path = raw.trim();
+        if (!path)
+            continue;
+        let match;
+        if (known.has(path)) {
+            match = path;
+        }
+        else {
+            const bySuffix = [...known].filter((k) => k.endsWith("/" + path));
+            if (bySuffix.length > 0) {
+                match = bySuffix.sort((a, b) => a.length - b.length)[0];
+            }
+            else {
+                const base = path.split("/").pop();
+                const byBase = knownPaths.filter((k) => k.split("/").pop() === base);
+                if (byBase.length > 0) {
+                    // closest directory wins; ties break alphabetically for determinism
+                    match = byBase
+                        .map((k) => ({ k, depth: sharedDirDepth(k, path) }))
+                        .sort((a, b) => b.depth - a.depth || a.k.localeCompare(b.k))[0].k;
+                }
+            }
+        }
+        if (match && !corrected.includes(match))
+            corrected.push(match);
+    }
+    return corrected;
+}
+exports.correctRelatedPaths = correctRelatedPaths;
+// --- Diff rendering ----------------------------------------------------------
+function getNewFileLineNumber(change) {
+    switch (change.type) {
+        case "add":
+            return change.ln;
+        case "normal":
+            return change.ln2;
+        case "del":
+            return null; // deleted lines don't exist in the new file
+    }
+}
+exports.getNewFileLineNumber = getNewFileLineNumber;
+function formatChange(change) {
+    const newLine = getNewFileLineNumber(change);
+    const lineLabel = newLine != null ? String(newLine) : "-";
+    const prefix = change.type === "add" ? "+" : change.type === "del" ? "-" : " ";
+    // change.content already has +/- prefix from parse-diff, strip it for clean formatting
+    const content = change.content.startsWith("+") || change.content.startsWith("-")
+        ? change.content.slice(1)
+        : change.content;
+    return `${lineLabel} ${prefix} ${content}`;
+}
+function formatFileDiff(file) {
+    return file.chunks
+        .map((chunk) => {
+        const header = chunk.content;
+        const lines = chunk.changes.map(formatChange).join("\n");
+        return `${header}\n${lines}`;
+    })
+        .join("\n\n");
+}
+exports.formatFileDiff = formatFileDiff;
+// --- Review batching ---------------------------------------------------------
+// Group changed files into review batches: files linked by imports belong to
+// the same call so the model can check cross-file consistency. Oversized
+// groups are split, evicting the least-connected files first.
+function buildReviewGroups(files, importsOf, budget) {
+    var _a;
+    const diffTokensOf = (f) => estimateTokens(formatFileDiff(f));
+    const groupTokens = (g) => g.reduce((s, f) => s + diffTokensOf(f), 0);
+    // Union-find over import edges between changed files
+    const parent = new Map();
+    const find = (x) => {
+        let root = x;
+        while (parent.get(root) !== root)
+            root = parent.get(root);
+        while (parent.get(x) !== root) {
+            const next = parent.get(x);
+            parent.set(x, root);
+            x = next;
+        }
+        return root;
+    };
+    const union = (a, b) => {
+        const ra = find(a);
+        const rb = find(b);
+        if (ra !== rb)
+            parent.set(ra, rb);
+    };
+    for (const f of files)
+        parent.set(f.to, f.to);
+    for (const [path, deps] of importsOf) {
+        for (const dep of deps) {
+            if (parent.has(dep))
+                union(path, dep);
+        }
+    }
+    const components = new Map();
+    for (const f of files) {
+        const root = find(f.to);
+        const arr = (_a = components.get(root)) !== null && _a !== void 0 ? _a : [];
+        arr.push(f);
+        components.set(root, arr);
+    }
+    // Merge components: same directory first (most likely related), then any
+    // remaining groups while the combined diffs still fit the budget
+    const dirOf = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+    const groups = [...components.values()].sort((a, b) => dirOf(a[0].to).localeCompare(dirOf(b[0].to)) ||
+        groupTokens(b) - groupTokens(a));
+    const merged = [];
+    for (const g of groups) {
+        const target = merged.find((m) => groupTokens(m) + groupTokens(g) <= budget &&
+            dirOf(m[0].to) === dirOf(g[0].to));
+        if (target)
+            target.push(...g);
+        else
+            merged.push([...g]);
+    }
+    for (let i = 0; i < merged.length; i++) {
+        for (let j = merged.length - 1; j > i; j--) {
+            if (groupTokens(merged[i]) + groupTokens(merged[j]) <= budget) {
+                merged[i].push(...merged[j]);
+                merged.splice(j, 1);
+            }
+        }
+    }
+    // Split any group still over budget: repeatedly evict the file with the
+    // fewest import links to the rest (largest diff breaks ties), keeping the
+    // tightly-coupled core together. Evicted files form a spill group that is
+    // itself split recursively.
+    const result = [];
+    const intraLinks = (f, g) => {
+        var _a;
+        const deps = (_a = importsOf.get(f.to)) !== null && _a !== void 0 ? _a : new Set();
+        const outgoing = [...deps].filter((d) => g.some((o) => o.to === d)).length;
+        const incoming = g.filter((o) => { var _a; return ((_a = importsOf.get(o.to)) !== null && _a !== void 0 ? _a : new Set()).has(f.to); }).length;
+        return outgoing + incoming;
+    };
+    const pickVictim = (g) => g.reduce((worst, f) => {
+        const score = (c) => intraLinks(c, g) * 1e9 - diffTokensOf(c);
+        return score(f) < score(worst) ? f : worst;
+    }, g[0]);
+    const splitGroup = (g) => {
+        if (g.length === 1 || groupTokens(g) <= budget)
+            return [g];
+        const spill = [];
+        let current = [...g];
+        while (current.length > 1 && groupTokens(current) > budget) {
+            const victim = pickVictim(current);
+            current = current.filter((f) => f !== victim);
+            spill.push(victim);
+        }
+        return [...splitGroup(current), ...(spill.length ? splitGroup(spill) : [])];
+    };
+    for (const g of merged)
+        result.push(...splitGroup(g));
+    return result;
+}
+exports.buildReviewGroups = buildReviewGroups;
+function sharedDirDepth(a, b) {
+    const sa = a.split("/").slice(0, -1);
+    const sb = b.split("/").slice(0, -1);
+    let i = 0;
+    while (i < sa.length && i < sb.length && sa[i] === sb[i])
+        i++;
+    return i;
+}
+// Nearby same-language repo files that may import the batch files, nearest by
+// shared directory first; capped to bound the number of getContent calls.
+function selectCallerCandidates(batchPaths, repoTree, changedPaths) {
+    const batchLanguages = new Set(batchPaths.map(languageOf).filter((l) => l !== "unknown"));
+    const scored = [];
+    for (const path of repoTree) {
+        if (changedPaths.has(path))
+            continue;
+        const lang = languageOf(path);
+        if (lang === "unknown" || !batchLanguages.has(lang))
+            continue;
+        const depth = Math.max(...batchPaths.map((b) => sharedDirDepth(path, b)));
+        if (depth >= 1)
+            scored.push({ path, depth });
+    }
+    scored.sort((a, b) => b.depth - a.depth || a.path.localeCompare(b.path));
+    return scored.slice(0, exports.MAX_REFERENCE_CANDIDATES).map((s) => s.path);
+}
+exports.selectCallerCandidates = selectCallerCandidates;
+// One line per changed file (+adds/-dels), shown in every batch prompt so the
+// model knows the full scope of the PR even when it spans several batches.
+function summarizeChangedFiles(files) {
+    return files
+        .map((f) => {
+        let add = 0;
+        let del = 0;
+        for (const chunk of f.chunks) {
+            for (const change of chunk.changes) {
+                if (change.type === "add")
+                    add++;
+                else if (change.type === "del")
+                    del++;
+            }
+        }
+        const path = f.to && f.to !== "/dev/null" ? f.to : `${f.from} (deleted)`;
+        return `- ${path} (+${add}/-${del})`;
+    })
+        .join("\n");
+}
+exports.summarizeChangedFiles = summarizeChangedFiles;
+
+
+/***/ }),
+
 /***/ 3109:
 /***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
 
@@ -48,11 +518,20 @@ const rest_1 = __nccwpck_require__(5375);
 const parse_diff_1 = __importDefault(__nccwpck_require__(4833));
 const minimatch_1 = __importDefault(__nccwpck_require__(2002));
 const providers_1 = __nccwpck_require__(6371);
+const analysis_1 = __nccwpck_require__(4029);
 const GITHUB_TOKEN = core.getInput("GITHUB_TOKEN");
 const API_KEY = core.getInput("API_KEY") || core.getInput("OPENAI_API_KEY");
 const API_MODEL = core.getInput("API_MODEL") || core.getInput("OPENAI_API_MODEL") || "gpt-4";
 const API_PROVIDER = core.getInput("API_PROVIDER") || "openai";
 const API_BASE_URL = core.getInput("API_BASE_URL") || "";
+// Response (output) token cap. 20480 works with every provider's default
+// model; raise it via the MAX_TOKENS input for endpoints that accept larger
+// outputs (e.g. 131072 on Anthropic-compatible endpoints with 512K context).
+const MAX_TOKENS = parseInt(core.getInput("MAX_TOKENS") || "20480", 10);
+// Approximate token budget (prompt instructions + diffs + file context +
+// reference files) per review batch. Defaults sized for a 256K-input model so
+// a typical PR is reviewed in a single cross-file call.
+const CONTEXT_WINDOW_TOKENS = parseInt(core.getInput("CONTEXT_WINDOW_TOKENS") || "262144", 10);
 if (!API_KEY) {
     core.setFailed("API_KEY (or OPENAI_API_KEY) is required.");
     process.exit(1);
@@ -62,11 +541,16 @@ const provider = (0, providers_1.createProvider)(API_PROVIDER, {
     apiKey: API_KEY,
     model: API_MODEL,
     baseUrl: API_BASE_URL || undefined,
+    maxTokens: MAX_TOKENS,
 });
 function getPRDetails() {
-    var _a, _b;
+    var _a, _b, _c, _d;
     return __awaiter(this, void 0, void 0, function* () {
-        const { repository, number } = JSON.parse((0, fs_1.readFileSync)(process.env.GITHUB_EVENT_PATH || "", "utf8"));
+        const payload = JSON.parse((0, fs_1.readFileSync)(process.env.GITHUB_EVENT_PATH || "", "utf8"));
+        // pull_request payloads carry a top-level number; issue_comment payloads
+        // (the /review command) carry it on the issue object
+        const number = (_a = payload.number) !== null && _a !== void 0 ? _a : (_b = payload.issue) === null || _b === void 0 ? void 0 : _b.number;
+        const { repository } = payload;
         const prResponse = yield octokit.pulls.get({
             owner: repository.owner.login,
             repo: repository.name,
@@ -76,10 +560,93 @@ function getPRDetails() {
             owner: repository.owner.login,
             repo: repository.name,
             pull_number: number,
-            title: (_a = prResponse.data.title) !== null && _a !== void 0 ? _a : "",
-            description: (_b = prResponse.data.body) !== null && _b !== void 0 ? _b : "",
+            title: (_c = prResponse.data.title) !== null && _c !== void 0 ? _c : "",
+            description: (_d = prResponse.data.body) !== null && _d !== void 0 ? _d : "",
+            headSha: prResponse.data.head.sha,
         };
     });
+}
+function getFileContent(owner, repo, path, ref) {
+    return __awaiter(this, void 0, void 0, function* () {
+        try {
+            const response = yield octokit.repos.getContent({ owner, repo, path, ref });
+            const data = response.data;
+            if (Array.isArray(data) || data.type !== "file")
+                return null;
+            const content = Buffer.from(data.content, "base64").toString("utf-8");
+            return content.split("\n");
+        }
+        catch (_a) {
+            return null;
+        }
+    });
+}
+function getRepoTree(owner, repo, ref) {
+    return __awaiter(this, void 0, void 0, function* () {
+        try {
+            const response = yield octokit.git.getTree({
+                owner,
+                repo,
+                tree_sha: ref,
+                recursive: "true",
+            });
+            return response.data.tree
+                .filter((entry) => entry.type === "blob" && entry.path)
+                .map((entry) => entry.path);
+        }
+        catch (e) {
+            console.warn("Could not fetch repository tree, reference discovery disabled:", e instanceof Error ? e.message : e);
+            return null;
+        }
+    });
+}
+// Invisible HTML marker appended to every comment this action posts, so its
+// own comments can be recognized later regardless of which token posted them
+const COMMENT_MARKER = "<!-- ai-code-reviewer -->";
+const PROMPT_OVERHEAD_TOKENS = 2000; // prompt instructions + PR title/description
+const CONTEXT_LINES = 20; // unchanged lines of surrounding code kept around each hunk
+// estimateTokens() assumes ~4 chars/token, which underestimates CJK-heavy
+// content; keep 10% headroom so batched prompts stay inside the model input limit
+const TOKEN_ESTIMATE_SAFETY = 0.9;
+// Share of the batch token budget usable for unchanged related reference files
+const REFERENCE_BUDGET_RATIO = 0.25;
+function batchTokenBudget() {
+    return Math.floor((CONTEXT_WINDOW_TOKENS - PROMPT_OVERHEAD_TOKENS) * TOKEN_ESTIMATE_SAFETY);
+}
+function extractContextWindow(fileLines, chunks, tokenBudget) {
+    const maxChars = tokenBudget * 4;
+    // 收集每个 chunk 变更区域的行范围（1-based）
+    const ranges = chunks.map((chunk) => {
+        const start = Math.max(1, chunk.newStart - CONTEXT_LINES);
+        const end = Math.min(fileLines.length, chunk.newStart + chunk.newLines + CONTEXT_LINES - 1);
+        return [start, end];
+    });
+    // 合并重叠区间
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const [s, e] of ranges) {
+        if (merged.length > 0 && s <= merged[merged.length - 1][1] + 1) {
+            merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e);
+        }
+        else {
+            merged.push([s, e]);
+        }
+    }
+    // 收集行，超出 token 预算即截断
+    const resultLines = [];
+    let usedChars = 0;
+    for (const [s, e] of merged) {
+        for (let i = s; i <= e; i++) {
+            const line = `${String(i).padStart(4, " ")} | ${fileLines[i - 1]}`;
+            if (usedChars + line.length + 1 > maxChars) {
+                resultLines.push("     | ... (truncated to fit context window)");
+                return resultLines.join("\n");
+            }
+            resultLines.push(line);
+            usedChars += line.length + 1;
+        }
+    }
+    return resultLines.join("\n");
 }
 function getDiff(owner, repo, pull_number) {
     return __awaiter(this, void 0, void 0, function* () {
@@ -93,68 +660,293 @@ function getDiff(owner, repo, pull_number) {
         return response.data;
     });
 }
+function getChangedFilesBetweenCommits(owner, repo, baseSha, headSha) {
+    var _a;
+    return __awaiter(this, void 0, void 0, function* () {
+        const response = yield octokit.repos.compareCommits({
+            owner,
+            repo,
+            base: baseSha,
+            head: headSha,
+        });
+        const files = (_a = response.data.files) !== null && _a !== void 0 ? _a : [];
+        return new Set(files.map((f) => f.filename));
+    });
+}
 function analyzeCode(parsedDiff, prDetails) {
     return __awaiter(this, void 0, void 0, function* () {
         const comments = [];
-        for (const file of parsedDiff) {
-            if (file.to === "/dev/null")
-                continue; // Ignore deleted files
-            if (file.chunks.length === 0)
-                continue;
-            // Send all chunks of a file in one prompt
-            const prompt = createFilePrompt(file, prDetails);
-            const aiResponse = yield getAIResponse(prompt);
-            if (aiResponse) {
-                const newComments = createFileComment(file, aiResponse);
-                if (newComments.length > 0) {
-                    comments.push(...newComments);
-                }
+        const reviewable = parsedDiff.filter((file) => file.to && file.to !== "/dev/null" && file.chunks.length > 0);
+        if (reviewable.length === 0)
+            return comments;
+        // Fetch full contents once per changed file: needed both for import
+        // analysis and for per-file diff context
+        const contents = new Map();
+        yield Promise.all(reviewable.map((file) => __awaiter(this, void 0, void 0, function* () {
+            contents.set(file.to, yield getFileContent(prDetails.owner, prDetails.repo, file.to, prDetails.headSha));
+        })));
+        // Resolve import edges between changed files; fall back to added diff lines
+        // when the file content is unavailable
+        const changedPaths = new Set(reviewable.map((f) => f.to));
+        const importsOf = new Map();
+        const specifiersOf = new Map();
+        for (const file of reviewable) {
+            const lines = contents.get(file.to);
+            const text = lines
+                ? lines.join("\n")
+                : file.chunks
+                    .flatMap((chunk) => chunk.changes)
+                    .filter((change) => change.type !== "del")
+                    .map((change) => change.content.replace(/^[+-]/, ""))
+                    .join("\n");
+            const specs = (0, analysis_1.extractImportSpecifiers)(file.to, text);
+            specifiersOf.set(file.to, specs);
+            const deps = new Set();
+            for (const spec of specs) {
+                const resolved = (0, analysis_1.resolveImportSpecifier)(file.to, spec, changedPaths);
+                if (resolved && resolved !== file.to)
+                    deps.add(resolved);
+            }
+            importsOf.set(file.to, deps);
+        }
+        const repoTree = yield getRepoTree(prDetails.owner, prDetails.repo, prDetails.headSha);
+        const fetchCache = new Map();
+        for (const batch of (0, analysis_1.buildReviewGroups)(reviewable, importsOf, batchTokenBudget())) {
+            try {
+                comments.push(...(yield reviewBatch(batch, parsedDiff, contents, specifiersOf, repoTree, changedPaths, prDetails, fetchCache)));
+            }
+            catch (e) {
+                console.warn(`Batch review failed for [${batch
+                    .map((f) => f.to)
+                    .join(", ")}], skipping:`, e instanceof Error ? e.message : e);
             }
         }
         return comments;
     });
 }
-function getNewFileLineNumber(change) {
-    switch (change.type) {
-        case "add":
-            return change.ln;
-        case "normal":
-            return change.ln2;
-        case "del":
-            return null; // deleted lines don't exist in the new file
-    }
+// Discover unchanged repo files related to the batch: callers (files whose
+// imports resolve into the batch, or — for module-scoped languages like Swift
+// that have no file-level imports — files referencing a type declared in the
+// batch's changed lines) and forward dependencies (modules the batch calls,
+// kept for contract checking). All failures degrade to "no references".
+function findReferenceFiles(batch, specifiersOf, batchSymbols, changedPaths, repoTree, prDetails, tokenBudget, fetchCache) {
+    var _a;
+    return __awaiter(this, void 0, void 0, function* () {
+        const batchPaths = new Set(batch.map((f) => f.to));
+        const repoPathSet = new Set(repoTree);
+        const fetchLines = (path) => __awaiter(this, void 0, void 0, function* () {
+            if (!fetchCache.has(path)) {
+                fetchCache.set(path, yield getFileContent(prDetails.owner, prDetails.repo, path, prDetails.headSha));
+            }
+            return fetchCache.get(path);
+        });
+        // Insertion-ordered path → role; callers are discovered first so they win the cap
+        const found = new Map();
+        for (const candidate of (0, analysis_1.selectCallerCandidates)([...batchPaths], repoTree, changedPaths)) {
+            if (found.size >= analysis_1.MAX_REFERENCES_PER_BATCH)
+                break;
+            const lines = yield fetchLines(candidate);
+            if (!lines)
+                continue;
+            const content = lines.join("\n");
+            const linkedToBatch = (0, analysis_1.extractImportSpecifiers)(candidate, content).some((spec) => (0, analysis_1.resolveImportSpecifier)(candidate, spec, batchPaths) != null);
+            // Swift-style fallback: no file imports exist, so a nearby file counts as
+            // a caller when it references a type declared in the batch's diff
+            const referencesBatchSymbol = (0, analysis_1.referencesAnySymbol)(content, batchSymbols);
+            if (linkedToBatch || referencesBatchSymbol)
+                found.set(candidate, "caller");
+        }
+        if (found.size < analysis_1.MAX_REFERENCES_PER_BATCH) {
+            for (const file of batch) {
+                for (const spec of (_a = specifiersOf.get(file.to)) !== null && _a !== void 0 ? _a : []) {
+                    if (found.size >= analysis_1.MAX_REFERENCES_PER_BATCH)
+                        break;
+                    const resolved = (0, analysis_1.resolveImportSpecifier)(file.to, spec, repoPathSet);
+                    if (!resolved || changedPaths.has(resolved) || found.has(resolved)) {
+                        continue;
+                    }
+                    const lines = yield fetchLines(resolved);
+                    if (lines)
+                        found.set(resolved, "dependency");
+                }
+            }
+        }
+        // Fill contents within the reference budget; callers take precedence over
+        // dependencies when the budget runs out
+        const ordered = [...found.entries()].sort((a, b) => (a[1] === "caller" ? 0 : 1) - (b[1] === "caller" ? 0 : 1));
+        const refs = [];
+        let usedTokens = 0;
+        for (const [path, role] of ordered) {
+            const lines = yield fetchLines(path);
+            if (!lines)
+                continue;
+            const remainingTokens = tokenBudget - usedTokens;
+            if (remainingTokens < 512)
+                break;
+            const maxChars = remainingTokens * 4;
+            let content = lines.join("\n");
+            if (content.length > maxChars) {
+                content =
+                    content.slice(0, maxChars) + "\n... (truncated to fit reference budget)";
+            }
+            usedTokens += (0, analysis_1.estimateTokens)(content);
+            refs.push({ path, content, role });
+        }
+        return refs;
+    });
 }
-function formatChange(change) {
-    const newLine = getNewFileLineNumber(change);
-    const lineLabel = newLine != null ? String(newLine) : "-";
-    const prefix = change.type === "add" ? "+" : change.type === "del" ? "-" : " ";
-    // change.content already has +/- prefix from parse-diff, strip it for clean formatting
-    const content = change.content.startsWith("+") || change.content.startsWith("-")
-        ? change.content.slice(1)
-        : change.content;
-    return `${lineLabel} ${prefix} ${content}`;
+// Review one batch of related files in a single AI call and map the findings
+// back onto individual files.
+function reviewBatch(batch, allFiles, contents, specifiersOf, repoTree, changedPaths, prDetails, fetchCache) {
+    var _a, _b, _c, _d, _e;
+    return __awaiter(this, void 0, void 0, function* () {
+        const diffTexts = new Map();
+        let diffTokens = 0;
+        for (const file of batch) {
+            const text = (0, analysis_1.formatFileDiff)(file);
+            diffTexts.set(file.to, text);
+            diffTokens += (0, analysis_1.estimateTokens)(text);
+        }
+        const totalBudget = batchTokenBudget();
+        // Type names declared on added diff lines: the linkage signal for
+        // module-scoped languages (Swift) where files reference each other with no
+        // import statements
+        const addedLines = [];
+        for (const file of batch) {
+            for (const chunk of file.chunks) {
+                for (const change of chunk.changes) {
+                    if (change.type === "add")
+                        addedLines.push(change.content);
+                }
+            }
+        }
+        const batchSymbols = (0, analysis_1.extractDeclaredSymbols)(addedLines.join("\n"));
+        // Reference files get at most their budget share, and only if the diffs
+        // leave meaningful room
+        const references = [];
+        if (repoTree && totalBudget - diffTokens > 512) {
+            try {
+                references.push(...(yield findReferenceFiles(batch, specifiersOf, batchSymbols, changedPaths, repoTree, prDetails, Math.min(Math.floor(totalBudget * REFERENCE_BUDGET_RATIO), totalBudget - diffTokens - 512), fetchCache)));
+            }
+            catch (e) {
+                console.warn("Reference discovery failed, continuing without references:", e instanceof Error ? e.message : e);
+            }
+        }
+        const referenceTokens = references.reduce((s, r) => s + (0, analysis_1.estimateTokens)(r.content), 0);
+        // Per-file same-file context from whatever budget is left after diffs and
+        // references; skipped entirely when there is no meaningful room
+        const contexts = new Map();
+        const contextBudget = totalBudget - diffTokens - referenceTokens;
+        const perFileBudget = Math.floor(contextBudget / batch.length);
+        for (const file of batch) {
+            const lines = perFileBudget > 512 ? (_a = contents.get(file.to)) !== null && _a !== void 0 ? _a : null : null;
+            contexts.set(file.to, lines ? extractContextWindow(lines, file.chunks, perFileBudget) : null);
+        }
+        const prompt = createBatchPrompt(batch, prDetails, contexts, diffTexts, references, (0, analysis_1.summarizeChangedFiles)(allFiles));
+        const aiResponse = yield getAIResponse(prompt);
+        if (!aiResponse || aiResponse.length === 0)
+            return [];
+        // Map findings back to batch files: exact path → path suffix → unique
+        // basename → drop (guards against the model inventing file paths)
+        // Everything the model could legitimately name in relatedFiles: the files
+        // it saw diffs for, the PR's changed files from the overview, and reference
+        // files. Claims outside this set get corrected or dropped.
+        const knownPaths = [
+            ...batch.map((f) => f.to),
+            ...allFiles
+                .filter((f) => f.to && f.to !== "/dev/null")
+                .map((f) => f.to),
+            ...references.map((r) => r.path),
+        ];
+        const byFile = new Map();
+        for (const finding of aiResponse) {
+            const claimed = typeof finding.file === "string" ? finding.file.trim() : "";
+            let target;
+            if (claimed) {
+                target =
+                    (_b = batch.find((f) => f.to === claimed)) !== null && _b !== void 0 ? _b : batch.find((f) => f.to.endsWith("/" + claimed));
+                if (!target) {
+                    const base = claimed.split("/").pop();
+                    const matches = batch.filter((f) => f.to.split("/").pop() === base);
+                    if (matches.length === 1)
+                        target = matches[0];
+                }
+            }
+            else if (batch.length === 1) {
+                // Single-file batches may legitimately omit the file field
+                target = batch[0];
+            }
+            if (!target) {
+                console.warn(`Dropping review finding for unrecognized file "${finding.file}"`);
+                continue;
+            }
+            const arr = (_c = byFile.get(target.to)) !== null && _c !== void 0 ? _c : [];
+            arr.push(Object.assign(Object.assign({}, finding), { relatedFiles: (0, analysis_1.correctRelatedPaths)((_d = finding.relatedFiles) !== null && _d !== void 0 ? _d : [], knownPaths) }));
+            byFile.set(target.to, arr);
+        }
+        const comments = [];
+        for (const file of batch) {
+            comments.push(...createFindingComments(file, (_e = byFile.get(file.to)) !== null && _e !== void 0 ? _e : []));
+        }
+        return comments;
+    });
 }
-function createFilePrompt(file, prDetails) {
-    const allChunksFormatted = file.chunks
-        .map((chunk) => {
-        const header = chunk.content;
-        const lines = chunk.changes.map(formatChange).join("\n");
-        return `${header}\n${lines}`;
+function createBatchPrompt(files, prDetails, contexts, diffTexts, references, changedFileOverview) {
+    const fileList = files.map((f) => `- ${f.to}`).join("\n");
+    const fileSections = files
+        .map((file) => {
+        var _a;
+        const context = contexts.get(file.to);
+        const contextBlock = context
+            ? `\n该文件上下文（供参考，无需对此部分发表意见）：\n\n\`\`\`\n${context}\n\`\`\`\n`
+            : "";
+        return `### 文件：${file.to}\n${contextBlock}\n待审查的 Git Diff：\n\n\`\`\`diff\n${(_a = diffTexts.get(file.to)) !== null && _a !== void 0 ? _a : ""}\n\`\`\`\n`;
     })
-        .join("\n\n");
-    return `你的任务是审查 Pull Request。指令如下：
+        .join("\n");
+    const referencesSection = references.length > 0
+        ? `\n关联参考文件（本次 PR 未修改，仅供理解模块间的调用关系，绝对不要对这些文件的内容发表意见）：\n\n${references
+            .map((r) => `#### 参考文件：${r.path}（${r.role === "caller"
+            ? "调用了本次变更文件的使用方"
+            : "被本次变更文件调用的依赖"}）\n\`\`\`\n${r.content}\n\`\`\``)
+            .join("\n\n")}\n`
+        : "";
+    return `你的任务是审查 Pull Request 中的多个相互关联的文件。指令如下：
 - 只输出 JSON，不要输出任何自然语言描述、前言或解释。
-- 以如下 JSON 格式返回结果：{"reviews": [{"lineNumber": <行号>, "reviewComment": "<审查意见>"}]}
-- lineNumber 必须是新文件中的行号（标有"+"或空格的行），不能是被删除的行（标有"-"的行）。
-- 只对新增（"+"）或上下文（" "）行进行评论，不对删除（"-"）行进行评论。
+- 以如下 JSON 格式返回结果：{"reviews": [{"file": "<文件路径>", "lineNumber": <行号>, "severity": "<critical|high|medium>", "reviewComment": "<审查意见>", "relatedFiles": ["<相关文件路径>"]}]}
+  - critical：必然触发的问题——代码逻辑本身就是错的，只要执行到此处就会崩溃或产生错误结果（空指针解引用、数组越界、整数截断导致计算错误、逻辑判断反向等）
+  - high：条件触发的严重问题——需要特定场景才暴露，但一旦触发影响严重（并发访问导致的竞态或数据损坏、资源泄漏积累导致耗尽、内部可变状态被外部修改导致不一致等）
+  - medium：有具体后果的风险问题——必须能明确说出它在什么场景下、如何造成实际损害；说不出具体后果就不要报
+- 报告门槛（优先级最高的规则）：
+  - 属于两种都合理的做法之间的取舍时，绝对不要报告——例如错误处理策略（截断/返回 NaN/抛错各有适用场景）、命名与语义偏好、API 设计风格、实现方式选择
+  - 判断标准：这个问题在任何合理的代码标准下都会被认定为缺陷吗？如果需要讨论才能确定对错，就不要报告
+  - 宁可少报也不报告可争议的意见；返回空数组是完全可接受、甚至值得鼓励的结果
+- relatedFiles：当问题涉及多个文件（跨文件联动问题）时，列出所有涉及文件的完整路径——必须包括 file 字段所指文件以及每一个受影响的使用方/依赖（参考文件中出现相关调用点的文件也必须列入，一个都不能漏）；单文件问题返回空数组。
+- file 字段必须原样复制下方"待审查文件列表"中列出的某个路径，绝对不要编造列表之外的文件。
+- lineNumber 必须是 file 字段所指文件的新文件行号（标有"+"或空格的行），不能是被删除的行（标有"-"的行）。
+- 只对新增（"+"）或上下文（" "）行进行评论，不对删除（"-"）行发表评论，也不对参考文件发表评论。
 - 不要给出正面评价或赞美。
-- 只有在发现需要改进的地方时才提供意见，否则"reviews"应为空数组。
+- 如果所有文件都没有值得提出的问题，"reviews" 直接返回空数组，不要为了评论而勉强找问题。
+- 忽略纯代码风格、格式化或命名偏好类的琐碎问题，除非它们会带来实际风险。
 - 以 GitHub Markdown 格式书写评论。
 - 仅将给定的描述用于整体背景理解，只对代码本身进行评论。
 - 重要：绝对不要建议在代码中添加注释。
+- 每条意见必须说明该问题会导致什么后果，而不只是描述问题本身。
 - 如果相邻行有多个问题，请合并为一条审查意见，放在最相关的行上。
+- 跨文件一致性是本次审查的重点：多个文件的修改通常是同一个功能的联动变更，请重点检查它们之间是否协调一致：
+  - 函数/接口/方法的签名、参数、返回值在一处变更后，所有文件（含参考文件）中的调用方是否同步适配
+  - 类型、常量、枚举、配置键的重命名或删除是否在所有使用处同步更新
+  - 模块间契约（错误码、事件名、序列化结构、API 路径与参数）是否相互匹配
+  - 联动修改是否完整，是否存在"改了一处、漏了另一处"的情况
+  - 本次变更是否会破坏参考文件（未修改的使用方）中的现有调用
+- 请重点审查以下维度：
+  - 安全性：未校验的输入、注入风险、敏感信息泄露、权限控制缺失
+  - 正确性：空值/null 未处理、边界条件、异常未捕获、逻辑错误、数值运算错误（浮点精度丢失、整数截断、单位混用、溢出）
+  - 并发安全：非线程安全对象在共享状态中使用、竞态条件、共享可变状态被并发访问或修改
+  - 资源管理：IO/连接/文件等资源未释放、未使用 try-with-resources 或等效的资源关闭机制
+  - 性能：不必要的重复计算、循环中的昂贵操作
+  - 可维护性：重复逻辑、函数职责过重、命名歧义、对外暴露内部可变状态
 
-请审查文件"${file.to}"中的以下代码差异，并在撰写回复时将 Pull Request 标题和描述纳入考量。
+请审查下列文件中的代码差异，并在撰写回复时将 Pull Request 标题和描述纳入考量。
 
 Diff 格式说明：每行以新文件行号（或被删除行用"-"表示）开头，随后是变更类型标识（"+"表示新增，"-"表示删除，" "表示上下文/未变更），然后是代码内容。
 
@@ -164,55 +956,70 @@ Pull Request 描述：
 ---
 ${prDetails.description}
 ---
+本 PR 全部变更文件（仅供了解整体改动范围，其中部分文件可能不在本次审查列表中）：
+${changedFileOverview}
 
-待审查的 Git Diff：
-
-\`\`\`diff
-${allChunksFormatted}
-\`\`\`
-`;
+待审查文件列表（file 字段只能从中选择）：
+${fileList}
+${referencesSection}
+${fileSections}`;
 }
 function getAIResponse(prompt) {
     return __awaiter(this, void 0, void 0, function* () {
+        // Providers surface transient API/parse failures as null; retry once before
+        // giving up, since a failed batch now loses several files at once
+        const first = yield provider.getReview(prompt);
+        if (first)
+            return first;
+        console.warn("AI review call returned no result, retrying once...");
         return provider.getReview(prompt);
     });
 }
-function createFileComment(file, aiResponses) {
-    if (!file.to)
+const SEVERITY_ORDER = {
+    critical: 0,
+    high: 1,
+    medium: 2,
+};
+const SEVERITY_BADGE = {
+    critical: "🔴 **Critical**",
+    high: "🟠 **High**",
+    medium: "🔵 **Medium**",
+};
+// One review comment per finding, anchored to the finding's own line when it
+// is a valid new-file line (the file's first changed line otherwise).
+// Cross-file findings append the list of files they involve.
+function createFindingComments(file, findings) {
+    if (!file.to || findings.length === 0)
         return [];
-    // Collect all valid new-file line numbers across all chunks
+    // Valid new-file line numbers across all chunks, used for anchoring
     const validLines = new Set();
     for (const chunk of file.chunks) {
         for (const change of chunk.changes) {
-            const ln = getNewFileLineNumber(change);
+            const ln = (0, analysis_1.getNewFileLineNumber)(change);
             if (ln != null) {
                 validLines.add(ln);
             }
         }
     }
-    // Filter to valid responses only
-    const validResponses = aiResponses.filter((r) => {
+    const fallbackAnchor = validLines.size ? Math.min(...validLines) : undefined;
+    // Post the most severe findings first
+    const sorted = [...findings].sort((a, b) => { var _a, _b; return ((_a = SEVERITY_ORDER[a.severity]) !== null && _a !== void 0 ? _a : 2) - ((_b = SEVERITY_ORDER[b.severity]) !== null && _b !== void 0 ? _b : 2); });
+    return sorted.map((r) => {
+        var _a, _b;
+        const badge = (_a = SEVERITY_BADGE[r.severity]) !== null && _a !== void 0 ? _a : SEVERITY_BADGE.medium;
         const line = Number(r.lineNumber);
-        if (!validLines.has(line)) {
-            console.warn(`Skipping comment: line ${line} is not a valid new-file line for ${file.to}`);
-            return false;
-        }
-        return true;
-    });
-    if (validResponses.length === 0)
-        return [];
-    // Merge all comments into one, posted on the first mentioned line
-    const firstLine = Number(validResponses[0].lineNumber);
-    const mergedBody = validResponses
-        .map((r) => `**Line ${r.lineNumber}:** ${r.reviewComment}`)
-        .join("\n\n");
-    return [
-        {
-            body: mergedBody,
+        const anchored = validLines.has(line) ? line : undefined;
+        const lineRef = anchored != null ? ` **Line ${anchored}:**` : "";
+        const related = ((_b = r.relatedFiles) !== null && _b !== void 0 ? _b : []).filter((f) => typeof f === "string" && f);
+        const relatedSection = related.length
+            ? `\n\n**相关文件：** ${related.map((f) => `\`${f}\``).join("、")}`
+            : "";
+        return {
+            body: `${badge}${lineRef} ${r.reviewComment}${relatedSection}\n${COMMENT_MARKER}`,
             path: file.to,
-            line: firstLine,
-        },
-    ];
+            line: anchored !== null && anchored !== void 0 ? anchored : fallbackAnchor,
+        };
+    });
 }
 function getMergeSuggestion(prDetails, files, comments) {
     return __awaiter(this, void 0, void 0, function* () {
@@ -238,6 +1045,9 @@ ${prDetails.description}
 发现的审查问题：
 ${issuesSummary}
 
+评判标准：只有 Critical 和 High 问题构成"不建议合并"的理由；Medium 属于意见级建议，即使存在也不影响给出 ✅ 建议合并。
+注意：PR 标题和描述可能已过时（例如其中提到的问题已在后续提交中修复），请以上方的实际审查结果为准下结论，不要仅凭描述内容判断。
+
 请按以下格式给出回复（使用 GitHub Markdown）：
 
 1. 以标题开头："## 🤖 AI 代码审查 - 合并建议"
@@ -253,40 +1063,197 @@ ${issuesSummary}
 }
 function createReviewComment(owner, repo, pull_number, comments) {
     return __awaiter(this, void 0, void 0, function* () {
+        // One comment per file, anchored to the file's first changed line. True
+        // file-level comments (subject_type: "file") are only supported by the
+        // single-comment endpoint, not by createReview — attempting them here was
+        // always rejected with a 422.
+        const lineComments = comments.filter((c) => c.line != null);
+        if (lineComments.length < comments.length) {
+            console.warn(`Skipping ${comments.length - lineComments.length} comment(s) without a valid anchor line`);
+        }
+        if (lineComments.length === 0)
+            return;
         yield octokit.pulls.createReview({
             owner,
             repo,
             pull_number,
-            comments,
+            comments: lineComments.map((c) => ({
+                body: c.body,
+                path: c.path,
+                line: c.line,
+            })),
             event: "COMMENT",
         });
     });
 }
-function main() {
-    var _a;
+function getOpenReviewThreads(owner, repo, pull_number) {
     return __awaiter(this, void 0, void 0, function* () {
-        const prDetails = yield getPRDetails();
-        let diff;
-        const eventData = JSON.parse((0, fs_1.readFileSync)((_a = process.env.GITHUB_EVENT_PATH) !== null && _a !== void 0 ? _a : "", "utf8"));
-        if (eventData.action === "opened") {
-            diff = yield getDiff(prDetails.owner, prDetails.repo, prDetails.pull_number);
+        const threads = [];
+        let after = null;
+        try {
+            do {
+                const data = (yield octokit.graphql(`query($owner: String!, $name: String!, $number: Int!, $after: String) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              reviewThreads(first: 50, after: $after) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  id
+                  isResolved
+                  path
+                  comments(first: 5) { nodes { body } }
+                }
+              }
+            }
+          }
+        }`, { owner, name: repo, number: pull_number, after }));
+                const rt = data.repository.pullRequest.reviewThreads;
+                threads.push(...rt.nodes);
+                after = rt.pageInfo.hasNextPage ? rt.pageInfo.endCursor : null;
+            } while (after);
         }
-        else if (eventData.action === "synchronize") {
-            const newBaseSha = eventData.before;
-            const newHeadSha = eventData.after;
-            const response = yield octokit.repos.compareCommits({
-                headers: {
-                    accept: "application/vnd.github.v3.diff",
-                },
-                owner: prDetails.owner,
-                repo: prDetails.repo,
-                base: newBaseSha,
-                head: newHeadSha,
-            });
-            diff = String(response.data);
+        catch (e) {
+            console.warn("Could not fetch previous review threads:", e instanceof Error ? e.message : e);
+            return [];
+        }
+        return threads
+            .filter((t) => !t.isResolved)
+            .map((t) => {
+            const marked = t.comments.nodes.find((c) => { var _a; return (_a = c.body) === null || _a === void 0 ? void 0 : _a.includes(COMMENT_MARKER); });
+            if (!(marked === null || marked === void 0 ? void 0 : marked.body))
+                return null;
+            const lineMatch = marked.body.match(/\*\*Line (\d+):\*\*/);
+            return {
+                id: t.id,
+                path: t.path,
+                line: lineMatch ? Number(lineMatch[1]) : null,
+                snippet: marked.body.replace(COMMENT_MARKER, "").split("\n")[0].slice(0, 200),
+            };
+        })
+            .filter((t) => t !== null);
+    });
+}
+function resolveReviewedThreads(threads, reviewedPaths) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const resolved = new Set();
+        const outdated = threads.filter((t) => reviewedPaths.has(t.path));
+        for (const thread of outdated) {
+            try {
+                yield octokit.graphql(`mutation($threadId: ID!) {
+          resolveReviewThread(input: { threadId: $threadId }) {
+            thread { isResolved }
+          }
+        }`, { threadId: thread.id });
+                resolved.add(thread.id);
+            }
+            catch (e) {
+                console.warn(`Could not resolve previous thread on ${thread.path}:`, e instanceof Error ? e.message : e);
+            }
+        }
+        if (resolved.size > 0) {
+            console.log(`Resolved ${resolved.size} previous review thread(s) on re-reviewed files`);
+        }
+        return resolved;
+    });
+}
+// Comment bodies open with a severity badge (🔴/🟠/🔵); medium findings are
+// opinion-level and never block the merge verdict
+function severityOfBody(body) {
+    const head = body.slice(0, 30);
+    if (head.includes("🔴"))
+        return "critical";
+    if (head.includes("🟠"))
+        return "high";
+    return "medium";
+}
+// Compact follow-up summary that replaces the full merge suggestion on later
+// reviews, computed deterministically from thread resolution + fresh comments:
+// an old thread resolved and not re-flagged means fixed; resolved but
+// re-flagged means still open; threads on untouched files stay pending.
+// Only Critical/High findings block the merge verdict; Medium opinions are
+// listed but do not.
+function buildUpdateSummary(previousThreads, resolvedIds, comments, reviewedPaths) {
+    const key = (path, line) => `${path}:${line !== null && line !== void 0 ? line : "-"}`;
+    const currentKeys = new Set(comments.map((c) => key(c.path, c.line)));
+    const oldKeys = new Set(previousThreads.map((t) => key(t.path, t.line)));
+    const fixed = [];
+    const unfixed = [];
+    const pending = [];
+    for (const t of previousThreads) {
+        if (resolvedIds.has(t.id)) {
+            (currentKeys.has(key(t.path, t.line)) ? unfixed : fixed).push(t);
         }
         else {
-            console.log("Unsupported event:", process.env.GITHUB_EVENT_NAME);
+            pending.push(t);
+        }
+    }
+    const fresh = comments.filter((c) => !oldKeys.has(key(c.path, c.line)));
+    const blockingUnfixed = unfixed.filter((t) => severityOfBody(t.snippet) !== "medium").length;
+    const blockingFresh = fresh.filter((c) => severityOfBody(c.body) !== "medium").length;
+    const blocking = blockingUnfixed + blockingFresh;
+    const opinions = unfixed.length + fresh.length - blocking;
+    let conclusion;
+    if (blocking > 0) {
+        conclusion = `❌ 仍有 ${blocking} 个阻塞问题（Critical/High），暂不建议合并`;
+    }
+    else {
+        const notes = [];
+        if (opinions > 0)
+            notes.push(`另有 ${opinions} 条 Medium 意见（不阻塞）`);
+        if (pending.length > 0)
+            notes.push(`${pending.length} 个待确认项（对应文件未改动）`);
+        conclusion = `✅ 无阻塞问题，建议合并${notes.length > 0 ? `（${notes.join("，")}）` : ""}`;
+    }
+    const sections = [];
+    const list = (lines) => lines.map((l) => `- ${l}`).join("\n");
+    if (fixed.length > 0) {
+        sections.push(`### ✅ 已修复（本轮重审未再指出）\n\n${list(fixed.map((t) => { var _a; return `\`${t.path}\` Line ${(_a = t.line) !== null && _a !== void 0 ? _a : "?"}：${t.snippet}`; }))}`);
+    }
+    if (unfixed.length > 0) {
+        sections.push(`### ❌ 仍未修复\n\n${list(unfixed.map((t) => { var _a; return `\`${t.path}\` Line ${(_a = t.line) !== null && _a !== void 0 ? _a : "?"}：${t.snippet}（最新意见见上方新评论）`; }))}`);
+    }
+    if (fresh.length > 0) {
+        sections.push(`### 🆕 本轮新发现\n\n${list(fresh.map((c) => {
+            var _a;
+            return `\`${c.path}\` Line ${(_a = c.line) !== null && _a !== void 0 ? _a : "?"}：${c.body
+                .replace(COMMENT_MARKER, "")
+                .split("\n")[0]
+                .slice(0, 200)}`;
+        }))}`);
+    }
+    if (pending.length > 0) {
+        sections.push(`### 📌 待确认（文件未改动，沿用上次意见）\n\n${list(pending.map((t) => { var _a; return `\`${t.path}\` Line ${(_a = t.line) !== null && _a !== void 0 ? _a : "?"}：${t.snippet}`; }))}`);
+    }
+    return `## 🤖 AI 代码审查 - 更新摘要\n\n**结论：${conclusion}**\n\n${sections.join("\n\n")}`;
+}
+function main() {
+    var _a, _b, _c, _d, _e, _f, _g, _h;
+    return __awaiter(this, void 0, void 0, function* () {
+        const eventData = JSON.parse((0, fs_1.readFileSync)((_a = process.env.GITHUB_EVENT_PATH) !== null && _a !== void 0 ? _a : "", "utf8"));
+        const eventName = (_b = process.env.GITHUB_EVENT_NAME) !== null && _b !== void 0 ? _b : "";
+        // "/review" comment on a PR triggers a full re-scan: every file is
+        // re-reviewed with the latest context and all previous threads converge to
+        // fixed/unfixed. Any other comment is ignored.
+        if (eventName === "issue_comment") {
+            const body = ((_d = (_c = eventData.comment) === null || _c === void 0 ? void 0 : _c.body) !== null && _d !== void 0 ? _d : "").trim();
+            const onPullRequest = ((_e = eventData.issue) === null || _e === void 0 ? void 0 : _e.pull_request) != null;
+            const author = (_h = (_g = (_f = eventData.comment) === null || _f === void 0 ? void 0 : _f.user) === null || _g === void 0 ? void 0 : _g.login) !== null && _h !== void 0 ? _h : "";
+            const byBot = author === "github-actions[bot]" || author === "github-actions";
+            if (body !== "/review" || !onPullRequest || byBot) {
+                console.log(`Ignoring issue_comment event (${body.slice(0, 40) || "empty"})`);
+                return;
+            }
+        }
+        const fullRescan = eventName === "issue_comment";
+        const prDetails = yield getPRDetails();
+        let diff;
+        if (eventData.action === "opened" ||
+            eventData.action === "synchronize" ||
+            fullRescan) {
+            diff = yield getDiff(prDetails.owner, prDetails.repo, prDetails.pull_number);
+        }
+        else {
+            console.log("Unsupported event:", eventName);
             return;
         }
         if (!diff) {
@@ -298,22 +1265,72 @@ function main() {
             .getInput("exclude")
             .split(",")
             .map((s) => s.trim());
-        const filteredDiff = parsedDiff.filter((file) => {
+        let filteredDiff = parsedDiff.filter((file) => {
             return !excludePatterns.some((pattern) => { var _a; return (0, minimatch_1.default)((_a = file.to) !== null && _a !== void 0 ? _a : "", pattern); });
         });
+        // 对 synchronize 事件，只审查本次 push 中变更的文件，避免重复审查；
+        // /review 全量重扫不做此过滤，让所有旧线程都能收敛
+        if (!fullRescan && eventData.action === "synchronize") {
+            try {
+                const changedFiles = yield getChangedFilesBetweenCommits(prDetails.owner, prDetails.repo, eventData.before, eventData.after);
+                filteredDiff = filteredDiff.filter((file) => { var _a; return changedFiles.has((_a = file.to) !== null && _a !== void 0 ? _a : ""); });
+            }
+            catch (e) {
+                console.warn("Could not determine incremental changes, reviewing all files:", e instanceof Error ? e.message : e);
+            }
+        }
+        // Snapshot this action's open threads BEFORE posting new comments so the
+        // fresh comments are not included in the resolve set
+        const previousThreads = yield getOpenReviewThreads(prDetails.owner, prDetails.repo, prDetails.pull_number);
         const comments = yield analyzeCode(filteredDiff, prDetails);
         if (comments.length > 0) {
             yield createReviewComment(prDetails.owner, prDetails.repo, prDetails.pull_number, comments);
         }
-        // Post merge suggestion as a top-level PR comment
-        const mergeSuggestion = yield getMergeSuggestion(prDetails, filteredDiff, comments);
+        // Resolve previous findings on the files just re-reviewed: fixed issues
+        // stay resolved, still-present ones were re-flagged by the new review
+        const reviewedPaths = new Set(filteredDiff
+            .map((f) => { var _a; return (_a = f.to) !== null && _a !== void 0 ? _a : ""; })
+            .filter((p) => p && p !== "/dev/null"));
+        const resolvedIds = yield resolveReviewedThreads(previousThreads, reviewedPaths);
+        // First review: full AI merge suggestion. Follow-up pushes: compact
+        // deterministic fix-status summary. Both update the same single comment.
+        const mergeSuggestion = previousThreads.length > 0
+            ? buildUpdateSummary(previousThreads, resolvedIds, comments, reviewedPaths)
+            : yield getMergeSuggestion(prDetails, filteredDiff, comments);
         if (mergeSuggestion) {
-            yield octokit.issues.createComment({
-                owner: prDetails.owner,
-                repo: prDetails.repo,
-                issue_number: prDetails.pull_number,
-                body: mergeSuggestion,
-            });
+            const body = `${mergeSuggestion}\n${COMMENT_MARKER}`;
+            try {
+                const existing = yield octokit.issues.listComments({
+                    owner: prDetails.owner,
+                    repo: prDetails.repo,
+                    issue_number: prDetails.pull_number,
+                });
+                const previous = existing.data
+                    .filter((c) => { var _a; return (_a = c.body) === null || _a === void 0 ? void 0 : _a.includes(COMMENT_MARKER); })
+                    .pop();
+                // /review always opens a fresh summary comment (comment edits don't
+                // notify watchers, and an explicit re-scan deserves a timeline entry);
+                // regular pushes keep updating the latest one
+                if (previous && !fullRescan) {
+                    yield octokit.issues.updateComment({
+                        owner: prDetails.owner,
+                        repo: prDetails.repo,
+                        comment_id: previous.id,
+                        body,
+                    });
+                }
+                else {
+                    yield octokit.issues.createComment({
+                        owner: prDetails.owner,
+                        repo: prDetails.repo,
+                        issue_number: prDetails.pull_number,
+                        body,
+                    });
+                }
+            }
+            catch (e) {
+                console.warn("Could not update merge suggestion comment:", e instanceof Error ? e.message : e);
+            }
         }
     });
 }
@@ -349,26 +1366,22 @@ const types_1 = __nccwpck_require__(2933);
 class AnthropicProvider {
     constructor(config) {
         this.model = config.model;
+        this.maxTokens = config.maxTokens;
         this.client = new sdk_1.default(Object.assign({ apiKey: config.apiKey }, (config.baseUrl ? { baseURL: config.baseUrl } : {})));
     }
     getReview(prompt) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                const response = yield this.client.messages.create({
+                const stream = this.client.messages.stream({
                     model: this.model,
-                    max_tokens: 8192,
+                    max_tokens: this.maxTokens,
                     temperature: 0.2,
-                    messages: [
-                        {
-                            role: "user",
-                            content: prompt,
-                        },
-                    ],
+                    messages: [{ role: "user", content: prompt }],
                 });
+                const response = yield stream.finalMessage();
                 const textBlock = response.content.find((block) => block.type === "text");
-                if (!textBlock || textBlock.type !== "text") {
+                if (!textBlock || textBlock.type !== "text")
                     return null;
-                }
                 const raw = textBlock.text.trim() || "{}";
                 const res = (0, types_1.sanitizeJsonResponse)(raw);
                 return JSON.parse(res).reviews;
@@ -382,12 +1395,13 @@ class AnthropicProvider {
     chat(prompt) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                const response = yield this.client.messages.create({
+                const stream = this.client.messages.stream({
                     model: this.model,
-                    max_tokens: 8192,
+                    max_tokens: this.maxTokens,
                     temperature: 0.2,
                     messages: [{ role: "user", content: prompt }],
                 });
+                const response = yield stream.finalMessage();
                 const textBlock = response.content.find((block) => block.type === "text");
                 if (!textBlock || textBlock.type !== "text")
                     return null;
@@ -426,6 +1440,7 @@ const types_1 = __nccwpck_require__(2933);
 class GeminiProvider {
     constructor(config) {
         this.model = config.model;
+        this.maxTokens = config.maxTokens;
         if (config.baseUrl) {
             console.warn("Warning: Custom base URL is not supported for the Gemini provider and will be ignored.");
         }
@@ -438,7 +1453,7 @@ class GeminiProvider {
                     model: this.model,
                     generationConfig: {
                         temperature: 0.2,
-                        maxOutputTokens: 8192,
+                        maxOutputTokens: this.maxTokens,
                         responseMimeType: "application/json",
                     },
                 });
@@ -461,7 +1476,7 @@ class GeminiProvider {
                     model: this.model,
                     generationConfig: {
                         temperature: 0.2,
-                        maxOutputTokens: 8192,
+                        maxOutputTokens: this.maxTokens,
                     },
                 });
                 const result = yield model.generateContent(prompt);
@@ -530,17 +1545,18 @@ const types_1 = __nccwpck_require__(2933);
 class OpenAIProvider {
     constructor(config) {
         this.model = config.model;
+        this.maxTokens = config.maxTokens;
         this.client = new openai_1.default(Object.assign({ apiKey: config.apiKey }, (config.baseUrl ? { baseURL: config.baseUrl } : {})));
     }
     getReview(prompt) {
         var _a, _b;
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                const response = yield this.client.chat.completions.create(Object.assign(Object.assign({ model: this.model, temperature: 0.2, max_tokens: 8192, top_p: 1, frequency_penalty: 0, presence_penalty: 0 }, (this.model.includes("1106") || this.model.includes("turbo")
+                const response = yield this.client.chat.completions.create(Object.assign(Object.assign({ model: this.model, temperature: 0.2, max_tokens: this.maxTokens, top_p: 1, frequency_penalty: 0, presence_penalty: 0 }, (this.model.includes("1106") || this.model.includes("turbo")
                     ? { response_format: { type: "json_object" } }
                     : {})), { messages: [
                         {
-                            role: "system",
+                            role: "user",
                             content: prompt,
                         },
                     ] }));
@@ -561,7 +1577,7 @@ class OpenAIProvider {
                 const response = yield this.client.chat.completions.create({
                     model: this.model,
                     temperature: 0.2,
-                    max_tokens: 8192,
+                    max_tokens: this.maxTokens,
                     messages: [{ role: "user", content: prompt }],
                 });
                 return ((_b = (_a = response.choices[0].message) === null || _a === void 0 ? void 0 : _a.content) === null || _b === void 0 ? void 0 : _b.trim()) || null;
